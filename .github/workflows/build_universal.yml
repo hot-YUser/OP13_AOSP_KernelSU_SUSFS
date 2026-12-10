@@ -1,0 +1,1050 @@
+name: Build Universal OP13 LineageOS Kernel & Auto Release
+
+on:
+  repository_dispatch:
+    types: [upstream-updated]
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "LineageOS android_kernel_oneplus_sm8750 branch, 'default' (auto-follow default branch), or 40-char commit SHA"
+        required: true
+        default: "default"
+        type: string
+      modules_branch:
+        description: "LineageOS sm8750-modules & devicetrees branch, or 'default' (auto-follow default branch)"
+        required: true
+        default: "default"
+        type: string
+      root_flavors:
+        description: "Root flavor(s) to build (all = BakaSU + KernelSU + KernelSU-Next + SukiSU-Nova)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - bakasu
+          - kernelsu
+          - next
+          - sukisu-nova
+      lto_mode:
+        description: "Clang LTO mode (thin recommended for release; none for faster debug)"
+        required: true
+        default: "thin"
+        type: choice
+        options:
+          - thin
+          - none
+      clang_url:
+        description: "Google AOSP prebuilt clang tarball URL"
+        required: true
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel-2026/clang-r596125.tar.gz"
+        type: string
+      enable_susfs:
+        description: "Integrate SUSFS (gki-android15-6.6, WildKernels-aligned)"
+        required: true
+        default: true
+        type: boolean
+      build_clean_baseline:
+        description: "Diagnostic mode: skip Root/SUSFS to bisect KMI CRC issues (no Release)"
+        required: true
+        default: false
+        type: boolean
+      publish_release:
+        description: "Publish GitHub Release when KMI CRC gate passes"
+        required: true
+        default: true
+        type: boolean
+      custom_rom_url:
+        description: "Optional extra OnePlus 13 AOSP 17 ROM direct ZIP URL to include in CRC check"
+        required: false
+        default: ""
+        type: string
+      trigger_note:
+        description: "Optional note included in Release Notes"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: op13-universal-${{ inputs.kernel_ref || github.event.client_payload.kernel_ref || 'default' }}-${{ inputs.root_flavors || github.event.client_payload.root_flavors || 'all' }}
+  cancel-in-progress: false
+
+env:
+  KERNEL_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750.git
+  MODULES_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750-modules.git
+  DT_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750-devicetrees.git
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  SUSFS_BRANCH: gki-android15-6.6
+  AK3_REPO: https://github.com/osm0sis/AnyKernel3.git
+
+jobs:
+  resolve:
+    name: Resolve Snapshot & Build Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kernel_ref: ${{ steps.meta.outputs.kernel_ref }}
+      kernel_branch: ${{ steps.meta.outputs.kernel_branch }}
+      modules_branch: ${{ steps.meta.outputs.modules_branch }}
+      root_flavors: ${{ steps.meta.outputs.root_flavors }}
+      lto_mode: ${{ steps.meta.outputs.lto_mode }}
+      clang_url: ${{ steps.meta.outputs.clang_url }}
+      enable_susfs: ${{ steps.meta.outputs.enable_susfs }}
+      clean_baseline: ${{ steps.meta.outputs.clean_baseline }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      custom_rom_url: ${{ steps.meta.outputs.custom_rom_url }}
+      los_kern_sha: ${{ steps.meta.outputs.los_kern_sha }}
+      los_mods_sha: ${{ steps.meta.outputs.los_mods_sha }}
+      los_dt_sha: ${{ steps.meta.outputs.los_dt_sha }}
+      susfs_sha: ${{ steps.meta.outputs.susfs_sha }}
+      ak3_sha: ${{ steps.meta.outputs.ak3_sha }}
+      matrix_json: ${{ steps.meta.outputs.matrix_json }}
+    steps:
+      - name: Resolve immutable SHAs and fan-out matrix
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_KERNEL_REF: ${{ inputs.kernel_ref || github.event.client_payload.kernel_ref || 'default' }}
+          IN_MODULES_BRANCH: ${{ inputs.modules_branch || github.event.client_payload.modules_branch || 'default' }}
+          IN_ROOT_FLAVORS: ${{ inputs.root_flavors || github.event.client_payload.root_flavors || 'all' }}
+          IN_LTO_MODE: ${{ inputs.lto_mode || github.event.client_payload.lto_mode || 'thin' }}
+          IN_CLANG_URL: ${{ inputs.clang_url || github.event.client_payload.clang_url || 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel-2026/clang-r596125.tar.gz' }}
+          IN_ENABLE_SUSFS: ${{ github.event_name == 'repository_dispatch' && 'true' || format('{0}', inputs.enable_susfs) }}
+          IN_CLEAN_BASELINE: ${{ github.event_name == 'repository_dispatch' && 'false' || format('{0}', inputs.build_clean_baseline) }}
+          IN_PUBLISH_RELEASE: ${{ github.event_name == 'repository_dispatch' && (format('{0}', github.event.client_payload.publish_release) == 'false' && 'false' || 'true') || format('{0}', inputs.publish_release) }}
+          IN_CUSTOM_ROM_URL: ${{ inputs.custom_rom_url || github.event.client_payload.custom_rom_url || '' }}
+          DISPATCH_CHANGELOG: ${{ github.event.client_payload.changelog_md || '' }}
+          MANUAL_NOTE: ${{ inputs.trigger_note || '' }}
+        run: |
+          set -euo pipefail
+
+          resolve_default_branch() {
+            local repo="$1" out=""
+            for attempt in 1 2 3 4; do
+              out="$(timeout 30 git ls-remote --symref "$repo" HEAD | awk '/^ref: refs\/heads\//{sub("refs/heads/", "", $2); print $2; exit}' || true)"
+              if [ -n "$out" ]; then
+                echo "$out"
+                return 0
+              fi
+              sleep 4
+            done
+            echo "ERROR: failed to resolve default branch of ${repo}" >&2
+            return 1
+          }
+
+          resolve_sha() {
+            local repo="$1" ref="$2" out=""
+            if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "$ref"
+              return 0
+            fi
+            for attempt in 1 2 3 4; do
+              out="$(timeout 30 git ls-remote "$repo" "refs/heads/${ref}" | awk '{print $1}' | head -n1 || true)"
+              if [[ "$out" =~ ^[0-9a-fA-F]{40}$ ]]; then
+                echo "$out"
+                return 0
+              fi
+              sleep 4
+            done
+            echo "ERROR: failed to resolve ${repo} @ ${ref}" >&2
+            return 1
+          }
+
+          if [ "$IN_KERNEL_REF" = "default" ] || [ -z "$IN_KERNEL_REF" ]; then
+            KERNEL_BRANCH="$(resolve_default_branch "$KERNEL_REPO")"
+            EFFECTIVE_KERNEL_REF="$KERNEL_BRANCH"
+          elif [[ "$IN_KERNEL_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            KERNEL_BRANCH="$(resolve_default_branch "$KERNEL_REPO")"
+            EFFECTIVE_KERNEL_REF="$IN_KERNEL_REF"
+          else
+            KERNEL_BRANCH="$IN_KERNEL_REF"
+            EFFECTIVE_KERNEL_REF="$IN_KERNEL_REF"
+          fi
+
+          if [ "$IN_MODULES_BRANCH" = "default" ] || [ -z "$IN_MODULES_BRANCH" ]; then
+            EFFECTIVE_MODULES_BRANCH="$(resolve_default_branch "$MODULES_REPO")"
+          else
+            EFFECTIVE_MODULES_BRANCH="$IN_MODULES_BRANCH"
+          fi
+
+          LOS_KERN_SHA="$(resolve_sha "$KERNEL_REPO" "$EFFECTIVE_KERNEL_REF")"
+          LOS_MODS_SHA="$(resolve_sha "$MODULES_REPO" "$EFFECTIVE_MODULES_BRANCH")"
+          LOS_DT_SHA="$(resolve_sha "$DT_REPO" "$EFFECTIVE_MODULES_BRANCH")"
+          SUSFS_SHA="$(resolve_sha "$SUSFS_REPO" "$SUSFS_BRANCH")"
+          AK3_SHA="$(resolve_sha "$AK3_REPO" "master")"
+
+          # Resolve all 4 root implementations (1:1 aligned with WildKernels/GKI_KernelSU_SUSFS)
+          if [ "$IN_ENABLE_SUSFS" = "true" ]; then
+            NEXT_REPO="https://github.com/pershoot/KernelSU-Next.git"
+            NEXT_BRANCH="dev-susfs"
+            SUKISU_BRANCH="builtin"
+          else
+            NEXT_REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
+            NEXT_BRANCH="dev"
+            SUKISU_BRANCH="main"
+          fi
+
+          BAKASU_SHA="$(resolve_sha "https://github.com/Baka-SU/BakaSU.git" "main")"
+          KSU_SHA="$(resolve_sha "https://github.com/tiann/KernelSU.git" "main")"
+          NEXT_SHA="$(resolve_sha "$NEXT_REPO" "$NEXT_BRANCH")"
+          SUKISU_SHA="$(resolve_sha "https://github.com/SukiSU-Nova/SukiSU-Nova.git" "$SUKISU_BRANCH")"
+
+          MATRIX_JSON="$(python3 - "$IN_CLEAN_BASELINE" "$IN_ROOT_FLAVORS" \
+            "$BAKASU_SHA" "$KSU_SHA" "$NEXT_REPO" "$NEXT_BRANCH" "$NEXT_SHA" "$SUKISU_BRANCH" "$SUKISU_SHA" <<'PY'
+          import json, sys
+          clean, want, b_sha, k_sha, n_repo, n_br, n_sha, s_br, s_sha = sys.argv[1:10]
+          if clean == "true":
+              items = [{"flavor": "clean-baseline", "variant": "CleanBaseline", "dir": "", "repo": "", "branch": "", "commit": ""}]
+          else:
+              catalog = {
+                  "bakasu": {
+                      "flavor": "bakasu",
+                      "variant": "BakaSU",
+                      "dir": "BakaSU",
+                      "repo": "https://github.com/Baka-SU/BakaSU.git",
+                      "branch": "main",
+                      "commit": b_sha,
+                  },
+                  "kernelsu": {
+                      "flavor": "kernelsu",
+                      "variant": "KernelSU",
+                      "dir": "KernelSU",
+                      "repo": "https://github.com/tiann/KernelSU.git",
+                      "branch": "main",
+                      "commit": k_sha,
+                  },
+                  "next": {
+                      "flavor": "next",
+                      "variant": "KernelSU-Next",
+                      "dir": "KernelSU-Next",
+                      "repo": n_repo,
+                      "branch": n_br,
+                      "commit": n_sha,
+                  },
+                  "sukisu-nova": {
+                      "flavor": "sukisu-nova",
+                      "variant": "SukiSU-Nova",
+                      "dir": "SukiSU-Nova",
+                      "repo": "https://github.com/SukiSU-Nova/SukiSU-Nova.git",
+                      "branch": s_br,
+                      "commit": s_sha,
+                  },
+              }
+              order = ["bakasu", "kernelsu", "next", "sukisu-nova"]
+              keys = order if want == "all" else [want]
+              items = [catalog[k] for k in keys]
+          print(json.dumps({"include": items}, separators=(",", ":")))
+          PY
+          )"
+
+          mkdir -p "$RUNNER_TEMP/build-meta"
+          if [ "$EVENT_NAME" = "repository_dispatch" ] && [ -n "$DISPATCH_CHANGELOG" ]; then
+            printf "%s\n" "$DISPATCH_CHANGELOG" > "$RUNNER_TEMP/build-meta/upstream_changelog.md"
+          elif [ -n "$MANUAL_NOTE" ]; then
+            printf '%s\n' "$MANUAL_NOTE" > "$RUNNER_TEMP/build-meta/upstream_changelog.md"
+          else
+            printf '手動觸發建置（`workflow_dispatch`，目標：`%s`）。\n' "$IN_KERNEL_REF" > "$RUNNER_TEMP/build-meta/upstream_changelog.md"
+          fi
+
+          {
+            echo "kernel_ref=$EFFECTIVE_KERNEL_REF"
+            echo "kernel_branch=$KERNEL_BRANCH"
+            echo "modules_branch=$EFFECTIVE_MODULES_BRANCH"
+            echo "root_flavors=$IN_ROOT_FLAVORS"
+            echo "lto_mode=$IN_LTO_MODE"
+            echo "clang_url=$IN_CLANG_URL"
+            echo "enable_susfs=$IN_ENABLE_SUSFS"
+            echo "clean_baseline=$IN_CLEAN_BASELINE"
+            echo "publish_release=$IN_PUBLISH_RELEASE"
+            echo "custom_rom_url=$IN_CUSTOM_ROM_URL"
+            echo "los_kern_sha=$LOS_KERN_SHA"
+            echo "los_mods_sha=$LOS_MODS_SHA"
+            echo "los_dt_sha=$LOS_DT_SHA"
+            echo "susfs_sha=$SUSFS_SHA"
+            echo "ak3_sha=$AK3_SHA"
+            echo "matrix_json=$MATRIX_JSON"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved matrix: $MATRIX_JSON"
+          echo "LineageOS: kern=${LOS_KERN_SHA:0:10} mods=${LOS_MODS_SHA:0:10} dt=${LOS_DT_SHA:0:10}"
+          echo "SUSFS=${SUSFS_SHA:0:10} AK3=${AK3_SHA:0:10}"
+
+      - name: Upload build-meta artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-meta
+          path: ${{ runner.temp }}/build-meta
+          retention-days: 2
+
+  build:
+    name: Build (${{ matrix.variant }})
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve.outputs.matrix_json) }}
+    env:
+      KERNEL_REF: ${{ needs.resolve.outputs.kernel_ref }}
+      KERNEL_BRANCH: ${{ needs.resolve.outputs.kernel_branch }}
+      MODULES_BRANCH: ${{ needs.resolve.outputs.modules_branch }}
+      LTO_MODE: ${{ needs.resolve.outputs.lto_mode }}
+      CLANG_URL: ${{ needs.resolve.outputs.clang_url }}
+      ENABLE_SUSFS: ${{ needs.resolve.outputs.enable_susfs }}
+      CLEAN_BASELINE: ${{ needs.resolve.outputs.clean_baseline }}
+      PUBLISH_RELEASE: ${{ needs.resolve.outputs.publish_release }}
+      CUSTOM_ROM_URL: ${{ needs.resolve.outputs.custom_rom_url }}
+      LOS_KERN_SHA: ${{ needs.resolve.outputs.los_kern_sha }}
+      LOS_MODS_SHA: ${{ needs.resolve.outputs.los_mods_sha }}
+      LOS_DT_SHA: ${{ needs.resolve.outputs.los_dt_sha }}
+      SUSFS_SHA: ${{ needs.resolve.outputs.susfs_sha }}
+      AK3_SHA: ${{ needs.resolve.outputs.ak3_sha }}
+      ROOT_FLAVOR: ${{ matrix.flavor }}
+      ROOT_VARIANT: ${{ matrix.variant }}
+      ROOT_DIR: ${{ matrix.dir }}
+      ROOT_REPO: ${{ matrix.repo }}
+      ROOT_BRANCH: ${{ matrix.branch }}
+      ROOT_COMMIT: ${{ matrix.commit }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space & install build dependencies
+        timeout-minutes: 8
+        run: |
+          mkdir -p "$RUNNER_TEMP/out_pkg" "$RUNNER_TEMP/release_ready"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl device-tree-compiler dwarves \
+            flex git kmod libelf-dev libssl-dev lz4 openssl perl pkg-config \
+            python3 rsync xz-utils zip zstd
+          pahole --version
+
+      - name: Download AOSP Clang & clone LineageOS sm8750 sibling trio
+        id: fetch_src
+        timeout-minutes: 12
+        run: |
+          mkdir -p "$RUNNER_TEMP/clang" "$RUNNER_TEMP/kernel/oneplus"
+          echo "KERNEL_DIR=$RUNNER_TEMP/kernel/oneplus/sm8750" >> "$GITHUB_ENV"
+
+          (
+            curl -fL --retry 3 --retry-delay 5 --max-time 360 "$CLANG_URL" -o "$RUNNER_TEMP/clang.tar.gz"
+            tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/clang"
+            rm -f "$RUNNER_TEMP/clang.tar.gz"
+          ) &
+          PID_CLANG=$!
+
+          (
+            mkdir -p "$RUNNER_TEMP/kernel/oneplus/sm8750"
+            cd "$RUNNER_TEMP/kernel/oneplus/sm8750"
+            git init -q
+            git remote add origin "$KERNEL_REPO"
+            timeout 480 git fetch --depth=1 origin "$LOS_KERN_SHA"
+            git checkout -q FETCH_HEAD
+          ) &
+          PID_KERN=$!
+
+          (
+            mkdir -p "$RUNNER_TEMP/kernel/oneplus/sm8750-modules"
+            cd "$RUNNER_TEMP/kernel/oneplus/sm8750-modules"
+            git init -q
+            git remote add origin "$MODULES_REPO"
+            timeout 480 git fetch --depth=1 origin "$LOS_MODS_SHA"
+            git checkout -q FETCH_HEAD
+          ) &
+          PID_MODS=$!
+
+          (
+            mkdir -p "$RUNNER_TEMP/kernel/oneplus/sm8750-devicetrees"
+            cd "$RUNNER_TEMP/kernel/oneplus/sm8750-devicetrees"
+            git init -q
+            git remote add origin "$DT_REPO"
+            timeout 480 git fetch --depth=1 origin "$LOS_DT_SHA"
+            git checkout -q FETCH_HEAD
+          ) &
+          PID_DT=$!
+
+          wait "$PID_CLANG" "$PID_KERN" "$PID_MODS" "$PID_DT"
+
+          CLANG_VER=$("$RUNNER_TEMP/clang/bin/clang" --version | head -n 1)
+          echo "clang_ver=$CLANG_VER" >> "$GITHUB_OUTPUT"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/clang/lib64:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          head -n 6 "$RUNNER_TEMP/kernel/oneplus/sm8750/Makefile"
+
+      - name: Integrate Root (WildKernels root-setup aligned)
+        id: root_setup
+        if: ${{ env.CLEAN_BASELINE != 'true' }}
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+
+          # Full clone so KSU_VERSION rev-list counts are exact (mirrors WildKernels unshallow rule)
+          timeout 240 git clone --branch "$ROOT_BRANCH" "$ROOT_REPO" "$ROOT_DIR"
+          git -C "$ROOT_DIR" checkout -q -B "$ROOT_BRANCH" "$ROOT_COMMIT"
+
+          ACTUAL_SHA="$(git -C "$ROOT_DIR" rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$ROOT_COMMIT" ]; then
+            echo "ERROR: root commit mismatch: expected $ROOT_COMMIT, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          SHORT_SHA="${ACTUAL_SHA:0:8}"
+
+          # Flavor-specific deterministic KSU_VERSION & Kbuild guards (1:1 WildKernels root-setup)
+          if [ "$ROOT_FLAVOR" = "next" ]; then
+            timeout 120 git -C "$ROOT_DIR" fetch --tags https://github.com/KernelSU-Next/KernelSU-Next.git refs/heads/dev:refs/remotes/upstream/dev
+            BASE_COMMIT="$(git -C "$ROOT_DIR" merge-base HEAD refs/remotes/upstream/dev 2>/dev/null || echo "$ACTUAL_SHA")"
+            KSU_COUNT="$(git -C "$ROOT_DIR" rev-list --count "$BASE_COMMIT")"
+            KSU_TAG="$(git -C "$ROOT_DIR" describe --tags --abbrev=0 "$BASE_COMMIT" 2>/dev/null || echo "dev")"
+            VER_CODE=$((30000 + KSU_COUNT))
+            KBUILD="$ROOT_DIR/kernel/Kbuild"
+            if [ -f "$KBUILD" ] && grep -q 'BASE_BRANCH' "$KBUILD" && ! grep -q '^# CI: deterministic KSU_VERSION' "$KBUILD"; then
+              {
+                echo ''
+                echo '# CI: deterministic KSU_VERSION (WildKernels-aligned)'
+                echo "KSU_VERSION := $VER_CODE"
+                echo "KSU_VERSION_TAG := \"$KSU_TAG\""
+              } >> "$KBUILD"
+            fi
+            if [ -f "$KBUILD" ] && grep -q 'KernelSU requires either CONFIG_KPROBES' "$KBUILD"; then
+              sed -i 's/$(error "KernelSU requires either CONFIG_KPROBES=y or CONFIG_KSU_SUSFS=y")/$(warning "KernelSU requires either CONFIG_KPROBES=y or CONFIG_KSU_SUSFS=y")/' "$KBUILD"
+              echo "Softened KernelSU-Next mrproper config guard"
+            fi
+          elif [ "$ROOT_FLAVOR" = "bakasu" ]; then
+            KSU_COUNT="$(git -C "$ROOT_DIR" rev-list --count HEAD)"
+            KSU_TAG="$(git -C "$ROOT_DIR" describe --tags --abbrev=0 2>/dev/null || echo "main")"
+            VER_CODE=$((30000 + KSU_COUNT + 700))
+            if [ -f "$ROOT_DIR/kernel/Kbuild" ] && grep -q 'You should use \$(REPO_NAME) as a git submodule' "$ROOT_DIR/kernel/Kbuild"; then
+              sed -i 's/\$(error You should use \$(REPO_NAME) as a git submodule instead of copying code directly)/\$(warning You should use \$(REPO_NAME) as a git submodule instead of copying code directly)/' "$ROOT_DIR/kernel/Kbuild"
+            fi
+            COMPAT_MK="$ROOT_DIR/kernel/tools/susfs_compat.mk"
+            if [ -f "$COMPAT_MK" ] && grep -q 'Please wait susfs update' "$COMPAT_MK"; then
+              sed -i '/susfs has NOT update with latest KernelSU source/,$d' "$COMPAT_MK"
+              echo "Stripped BakaSU susfs_compat hard stop"
+            fi
+          elif [ "$ROOT_FLAVOR" = "kernelsu" ]; then
+            KSU_COUNT="$(git -C "$ROOT_DIR" rev-list --count HEAD)"
+            KSU_TAG="$(git -C "$ROOT_DIR" describe --tags --abbrev=0 2>/dev/null || echo "main")"
+            VER_CODE=$((30000 + KSU_COUNT))
+          elif [ "$ROOT_FLAVOR" = "sukisu-nova" ]; then
+            KSU_COUNT="$(git -C "$ROOT_DIR" rev-list --count HEAD)"
+            KSU_TAG="$(git -C "$ROOT_DIR" describe --tags --abbrev=0 2>/dev/null || echo "builtin")"
+            VER_CODE=$((30000 + KSU_COUNT))
+            python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" trim-sukisu-managers "$KERNEL_DIR/$ROOT_DIR"
+          fi
+
+          if [ ! -f "$ROOT_DIR/kernel/Kconfig" ] || [ ! -f "$ROOT_DIR/kernel/Makefile" ]; then
+            echo "ERROR: $ROOT_DIR/kernel missing Kconfig or Makefile" >&2
+            exit 1
+          fi
+
+          ln -sf "../${ROOT_DIR}/kernel" "$KERNEL_DIR/drivers/kernelsu"
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' "$KERNEL_DIR/drivers/Makefile" ||
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$KERNEL_DIR/drivers/Makefile"
+          grep -q 'source "drivers/kernelsu/Kconfig"' "$KERNEL_DIR/drivers/Kconfig" ||
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$KERNEL_DIR/drivers/Kconfig"
+
+          echo "sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "ver_code=$VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "ver_name=${KSU_TAG}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Integrated ${ROOT_VARIANT}: ${KSU_TAG}-${SHORT_SHA} (pre-calc code ${VER_CODE})"
+
+      - name: Integrate SUSFS (WildKernels susfs/action.yml 1:1 aligned)
+        id: susfs
+        if: ${{ env.ENABLE_SUSFS == 'true' && env.CLEAN_BASELINE != 'true' }}
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          git config --global user.name "ci-bot"
+          git config --global user.email "ci-bot@localhost"
+
+          # 1. Clone simonpunk/susfs4ksu at exact resolved commit
+          timeout 180 git clone -b "$SUSFS_BRANCH" "$SUSFS_REPO" "$RUNNER_TEMP/susfs4ksu"
+          git -C "$RUNNER_TEMP/susfs4ksu" checkout -q "$SUSFS_SHA"
+
+          # 2. For KernelSU-Next (pershoot dev-susfs), cherry-pick pershoot's 2 fs/susfs.c commits (WildKernels susfs-setup)
+          if [ "$ROOT_FLAVOR" = "next" ]; then
+            cd "$RUNNER_TEMP/susfs4ksu"
+            timeout 90 git fetch https://gitlab.com/pershoot/susfs4ksu.git \
+              6387756d64b3ab9ececefc4523627a9ee05a7519 \
+              161c058fed5544a6573d87124f346dadd5c4962d
+            for cp_sha in 6387756d64b3ab9ececefc4523627a9ee05a7519 161c058fed5544a6573d87124f346dadd5c4962d; do
+              if git cherry-pick "$cp_sha"; then
+                echo "Cherry-picked pershoot/susfs4ksu $cp_sha"
+              else
+                echo "WARN: cherry-pick $cp_sha had conflict (likely already superseded upstream), aborting pick and continuing check" >&2
+                git cherry-pick --abort || true
+              fi
+            done
+          fi
+
+          SUSFS_VER="$(grep -E '^#define SUSFS_VERSION' "$RUNNER_TEMP/susfs4ksu/kernel_patches/include/linux/susfs.h" | awk '{print $3}' | tr -d '"')"
+          echo "ver=$SUSFS_VER" >> "$GITHUB_OUTPUT"
+          echo "sha=${SUSFS_SHA:0:8}" >> "$GITHUB_OUTPUT"
+          echo "SUSFS: $SUSFS_VER (${SUSFS_SHA:0:8})"
+
+          # 3. For official tiann/KernelSU, apply 10_enable_susfs_for_ksu.patch (WildKernels susfs/action.yml)
+          if [ "$ROOT_FLAVOR" = "kernelsu" ]; then
+            cd "$KERNEL_DIR/$ROOT_DIR"
+            UPSTREAM_10="$RUNNER_TEMP/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
+            PATCH_10="$UPSTREAM_10"
+            if ! patch -p1 --dry-run --forward -f < "$UPSTREAM_10" >/dev/null 2>&1; then
+              echo "[*] 6.6 10_enable patch did not dry-run clean; trying gki-android14-6.1 copy (WildKernels fallback)"
+              timeout 60 curl -fsSL \
+                "https://gitlab.com/simonpunk/susfs4ksu/-/raw/gki-android14-6.1/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" \
+                -o "$RUNNER_TEMP/10_enable_61.patch" || true
+              if [ -s "$RUNNER_TEMP/10_enable_61.patch" ] && patch -p1 --dry-run --forward -f < "$RUNNER_TEMP/10_enable_61.patch" >/dev/null 2>&1; then
+                PATCH_10="$RUNNER_TEMP/10_enable_61.patch"
+              fi
+            fi
+            set +e
+            patch -p1 --forward < "$PATCH_10" | tee "$RUNNER_TEMP/out_pkg/ksu_10_patch.log"
+            P10_RC=${PIPESTATUS[0]}
+            set -e
+            REJ_10="$(find . -name '*.rej' | sort)"
+            if [ -n "$REJ_10" ] || [ "$P10_RC" -ne 0 ]; then
+              echo "=== 10_enable_susfs_for_ksu.patch FAILED (rc=$P10_RC) ===" >&2
+              mkdir -p "$RUNNER_TEMP/out_pkg/rejects_ksu"
+              for r in $REJ_10; do
+                cp --parents "$r" "$RUNNER_TEMP/out_pkg/rejects_ksu/"
+                echo "----- $r -----"
+                cat "$r"
+              done
+              exit 1
+            fi
+          fi
+
+          # 4. Copy fs/ & include/linux/ + guard priority helpers + restore context + apply 50_add patch (fail-loud)
+          cd "$KERNEL_DIR"
+          cp -v "$RUNNER_TEMP/susfs4ksu/kernel_patches/fs/"* fs/
+          cp -v "$RUNNER_TEMP/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+          python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" guard-priority-helpers fs/susfs.c
+
+          cp "$RUNNER_TEMP/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch" ./
+          python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" restore-context 50_add_susfs_in_gki-android15-6.6.patch "$KERNEL_DIR"
+
+          set +e
+          patch -p1 < 50_add_susfs_in_gki-android15-6.6.patch | tee "$RUNNER_TEMP/out_pkg/susfs_patch.log"
+          PATCH_RC=${PIPESTATUS[0]}
+          set -e
+
+          REJ_FILES="$(find . -name '*.rej' | sort)"
+          if [ -n "$REJ_FILES" ] || [ "$PATCH_RC" -ne 0 ]; then
+            echo "=== 50_add_susfs_in_gki-android15-6.6.patch FAILED (rc=$PATCH_RC) ===" >&2
+            mkdir -p "$RUNNER_TEMP/out_pkg/rejects"
+            for r in $REJ_FILES; do
+              cp --parents "$r" "$RUNNER_TEMP/out_pkg/rejects/"
+              echo "----- $r -----"
+              cat "$r"
+            done
+            exit 1
+          fi
+
+          # 5. VMA_PAD_START fallback & 6.6+ selinux_hide.c fix (WildKernels post-patch fixes)
+          if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
+            sed -i '1a #ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
+            echo "Added VMA_PAD_START fallback to fs/proc/task_mmu.c"
+          fi
+
+          python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" fix-selinux-hide "$KERNEL_DIR/$ROOT_DIR"
+
+      - name: Configure pure LineageOS 24 universal kernel
+        id: cfg
+        timeout-minutes: 5
+        run: |
+          cd "$KERNEL_DIR"
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            LOCALVERSION=""
+            KBUILD_BUILD_USER=build-user
+            KBUILD_BUILD_HOST=build-host
+            CONFIG_OPLUS_DEVICE_DTBS=y
+          )
+
+          timeout 180 make "${MAKE_ARGS[@]}" gki_defconfig vendor/sun_perf.config vendor/oplus/sun_perf.config
+
+          ./scripts/config --file out/.config \
+            --disable LOCALVERSION_AUTO \
+            --disable MODULE_SIG_ALL \
+            --disable MODULE_SIG_FORCE
+
+          if [ "$LTO_MODE" = "thin" ]; then
+            ./scripts/config --file out/.config \
+              --disable LTO_NONE \
+              --enable LTO_CLANG \
+              --enable LTO_CLANG_THIN
+          else
+            ./scripts/config --file out/.config \
+              --enable LTO_NONE \
+              --disable LTO_CLANG \
+              --disable LTO_CLANG_THIN
+          fi
+
+          if [ "$CLEAN_BASELINE" != "true" ]; then
+            python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" fix-selinux-hide "$KERNEL_DIR/$ROOT_DIR"
+            ./scripts/config --file out/.config --enable KSU
+            if [ "$ROOT_FLAVOR" = "bakasu" ]; then
+              # 1:1 aligned with WildKernels BakaSU fragments
+              ./scripts/config --file out/.config \
+                --enable KSU_TOOLKIT_SUPPORT \
+                --disable KSU_MULTI_MANAGER_SUPPORT
+            fi
+          fi
+
+          if [ "$ENABLE_SUSFS" = "true" ] && [ "$CLEAN_BASELINE" != "true" ]; then
+            # 1:1 aligned with WildKernels enable-susfs-kernel-configs.fragment (11 options)
+            ./scripts/config --file out/.config \
+              --enable KSU_SUSFS \
+              --enable KSU_SUSFS_SUS_PATH \
+              --enable KSU_SUSFS_SUS_MOUNT \
+              --enable KSU_SUSFS_SUS_KSTAT \
+              --enable KSU_SUSFS_SPOOF_UNAME \
+              --enable KSU_SUSFS_ENABLE_LOG \
+              --enable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+              --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              --enable KSU_SUSFS_SUS_MAP \
+              --enable KSU_SUSFS_OPEN_REDIRECT \
+              --enable KSU_SUSFS_PRIORITY_UID_FILTER
+          fi
+
+          timeout 120 make "${MAKE_ARGS[@]}" olddefconfig
+          timeout 120 make "${MAKE_ARGS[@]}" prepare
+
+          KVER="$(make -s "${MAKE_ARGS[@]}" kernelversion)"
+          KREL="$(grep -oP 'UTS_RELEASE "\K[^"]+' out/include/generated/utsrelease.h || cat out/include/config/kernel.release)"
+          echo "kver=$KVER" >> "$GITHUB_OUTPUT"
+          echo "krel=$KREL" >> "$GITHUB_OUTPUT"
+
+          echo "=== Kernel Version & Key Configs (${ROOT_VARIANT}) ==="
+          echo "kernelversion = $KVER"
+          echo "UTS_RELEASE   = $KREL"
+          grep -E '^CONFIG_(KSU|LTO|CFI_CLANG|MODVERSIONS|MODULE_SIG|LOCALVERSION)' out/.config | sort
+          cp out/.config "$RUNNER_TEMP/out_pkg/built.config"
+          cp out/include/generated/utsrelease.h "$RUNNER_TEMP/out_pkg/utsrelease.h"
+
+      - name: Build Image & vmlinux.symvers
+        id: compile
+        timeout-minutes: 40
+        run: |
+          cd "$KERNEL_DIR"
+          NPROC="$(nproc)"
+          echo "Building ${ROOT_VARIANT} with ${NPROC} cores (LTO=${LTO_MODE})..."
+          START_TS="$(date +%s)"
+
+          set -o pipefail
+          timeout 2280 make -j"$NPROC" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CC=clang \
+            LD=ld.lld \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            LOCALVERSION="" \
+            KBUILD_BUILD_USER=build-user \
+            KBUILD_BUILD_HOST=build-host \
+            CONFIG_OPLUS_DEVICE_DTBS=y \
+            Image 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+          END_TS="$(date +%s)"
+          echo "Build finished in $((END_TS - START_TS))s"
+          ls -lh out/arch/arm64/boot/Image out/vmlinux.symvers
+
+          # Extract exact compiled KSU_VERSION from Kbuild log when emitted, fallback to pre-calc
+          LOG_VER="$(grep -oE -- '-- [^:]+version( code)?: [0-9]+' "$RUNNER_TEMP/build.log" | tail -n1 | grep -oE '[0-9]+' || true)"
+          FINAL_VER="${LOG_VER:-${{ steps.root_setup.outputs.ver_code || 'none' }}}"
+          echo "ver_code=$FINAL_VER" >> "$GITHUB_OUTPUT"
+          echo "Compiled KSU version code: $FINAL_VER (log=${LOG_VER:-n/a})"
+          echo "SUSFS hits in Image: $(strings out/arch/arm64/boot/Image | grep -ci 'susfs' || true)"
+
+      - name: Run Multi-ROM live KMI / MODVERSIONS CRC verification gate
+        id: crc_gate
+        timeout-minutes: 10
+        run: |
+          cd "$KERNEL_DIR"
+          cp out/vmlinux.symvers "$RUNNER_TEMP/out_pkg/vmlinux.symvers"
+
+          EXTRA_ARGS=()
+          if [ -n "$CUSTOM_ROM_URL" ]; then
+            EXTRA_ARGS+=(--custom-rom-url "$CUSTOM_ROM_URL")
+          fi
+
+          set +e
+          python3 "$GITHUB_WORKSPACE/.github/scripts/verify_multi_rom.py" \
+            --symvers out/vmlinux.symvers \
+            --config out/.config \
+            --built-kver "${{ steps.cfg.outputs.kver }}" \
+            --built-krel "${{ steps.cfg.outputs.krel }}" \
+            --kernel-branch "$KERNEL_BRANCH" \
+            --extract-script "$GITHUB_WORKSPACE/.github/scripts/extract_rom_target.py" \
+            --out-dir "$RUNNER_TEMP/out_pkg" \
+            --use-sudo \
+            --step-summary "$GITHUB_STEP_SUMMARY" \
+            "${EXTRA_ARGS[@]}"
+          GATE_RC=$?
+          set -e
+
+          if [ "$GATE_RC" -eq 0 ]; then
+            echo "status=PASS" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=FAIL" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package AnyKernel3 ZIP (only when CRC gate PASS)
+        id: pkg
+        if: ${{ steps.crc_gate.outputs.status == 'PASS' }}
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/AnyKernel3"
+          cd "$RUNNER_TEMP/AnyKernel3"
+          git init -q
+          git remote add origin "$AK3_REPO"
+          timeout 120 git fetch --depth=1 origin "$AK3_SHA"
+          git checkout -q FETCH_HEAD
+
+          KVER="${{ steps.cfg.outputs.kver }}"
+          KREL="${{ steps.cfg.outputs.krel }}"
+          KSU_CODE="${{ steps.compile.outputs.ver_code }}"
+          SUSFS_VER="${{ steps.susfs.outputs.ver || 'none' }}"
+          LTO_TAG=$([ "$LTO_MODE" = "thin" ] && echo "ThinLTO" || echo "NoLTO")
+          LTO_SUFFIX=$([ "$LTO_MODE" = "thin" ] && echo "" || echo "-NoLTO")
+
+          BRANCH_SLUG="${KERNEL_BRANCH//\//-}"
+          if [ "$CLEAN_BASELINE" = "true" ]; then
+            BASE_NAME="OP13-${BRANCH_SLUG}-${KVER}-CleanBaseline${LTO_SUFFIX}"
+          elif [ "$ENABLE_SUSFS" = "true" ]; then
+            BASE_NAME="OP13-${BRANCH_SLUG}-${KVER}-${ROOT_VARIANT}_${KSU_CODE}-SUSFS_${SUSFS_VER}${LTO_SUFFIX}"
+          else
+            BASE_NAME="OP13-${BRANCH_SLUG}-${KVER}-${ROOT_VARIANT}_${KSU_CODE}${LTO_SUFFIX}"
+          fi
+
+          IMG_OUT="$RUNNER_TEMP/out_pkg/Image-${BASE_NAME}"
+          ZIP_NAME="AK3-${BASE_NAME}.zip"
+          ZIP_OUT="$RUNNER_TEMP/out_pkg/${ZIP_NAME}"
+
+          cp "$KERNEL_DIR/out/arch/arm64/boot/Image" "$IMG_OUT"
+
+          rm -rf .git README.md modules patch ramdisk
+          cp "$IMG_OUT" ./Image
+          cat > anykernel.sh << EOF
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=${BASE_NAME} (Multi-ROM KMI Verified)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          supported.versions=15-18
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+          zip -r9 "$ZIP_OUT" ./*
+
+          cd "$RUNNER_TEMP/out_pkg"
+          sha256sum "$ZIP_NAME" "$(basename "$IMG_OUT")" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cp "$ZIP_OUT" "$RUNNER_TEMP/release_ready/$ZIP_NAME"
+          cp "$RUNNER_TEMP/out_pkg/crc_table.md" "$RUNNER_TEMP/release_ready/crc_table.md"
+          cp "$RUNNER_TEMP/out_pkg/crc_summary_line.txt" "$RUNNER_TEMP/release_ready/crc_summary_line.txt"
+
+          python3 - "$RUNNER_TEMP/release_ready/flavor_result.json" \
+            "$ROOT_FLAVOR" "$ROOT_VARIANT" "$ROOT_REPO" "$ROOT_BRANCH" "$ROOT_COMMIT" \
+            "$KSU_CODE" "${{ steps.root_setup.outputs.ver_name || 'none' }}" \
+            "$KVER" "$KREL" "$LTO_TAG" "$SUSFS_VER" "${SUSFS_SHA:0:8}" "$ZIP_NAME" \
+            "${{ steps.fetch_src.outputs.clang_ver }}" <<'PY'
+          import json, sys
+          (outp, flavor, variant, repo, branch, commit, code, ver_name,
+           kver, krel, lto, susfs_ver, susfs_sha, zip_name, clang_ver) = sys.argv[1:16]
+          data = {
+              "flavor": flavor,
+              "variant": variant,
+              "repo": repo.removesuffix(".git").removeprefix("https://github.com/"),
+              "branch": branch,
+              "commit": commit[:8],
+              "ver_code": code,
+              "ver_name": ver_name,
+              "kver": kver,
+              "krel": krel,
+              "lto": lto,
+              "susfs_ver": susfs_ver,
+              "susfs_sha": susfs_sha,
+              "zip_name": zip_name,
+              "clang_ver": clang_ver,
+          }
+          with open(outp, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2, ensure_ascii=False)
+          PY
+
+      - name: Upload full debug & CRC artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: op13-${{ needs.resolve.outputs.kernel_branch }}-${{ matrix.flavor }}-${{ steps.cfg.outputs.kver || 'err' }}-run-${{ github.run_number }}-${{ steps.crc_gate.outputs.status || 'ERROR' }}
+          path: ${{ runner.temp }}/out_pkg
+          retention-days: 14
+
+      - name: Upload release-ready payload (only when CRC gate PASS)
+        if: ${{ steps.crc_gate.outputs.status == 'PASS' && env.PUBLISH_RELEASE == 'true' && env.CLEAN_BASELINE != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ready-${{ matrix.flavor }}
+          path: ${{ runner.temp }}/release_ready
+          retention-days: 2
+
+      - name: Enforce CRC gate status
+        if: ${{ steps.crc_gate.outputs.status != 'PASS' }}
+        run: |
+          echo "ERROR: Multi-ROM KMI / CRC verification gate FAILED for ${ROOT_VARIANT}!"
+          cat "$RUNNER_TEMP/out_pkg/crc_verification_report.txt" || true
+          exit 1
+
+  publish_release:
+    name: Publish GitHub Release (4-in-1 or Single-Root)
+    needs: [resolve, build]
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      needs.resolve.outputs.publish_release == 'true' &&
+      needs.resolve.outputs.clean_baseline != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KERNEL_REF: ${{ needs.resolve.outputs.kernel_ref }}
+      KERNEL_BRANCH: ${{ needs.resolve.outputs.kernel_branch }}
+      ROOT_FLAVORS: ${{ needs.resolve.outputs.root_flavors }}
+      ENABLE_SUSFS: ${{ needs.resolve.outputs.enable_susfs }}
+      LOS_KERN_SHA: ${{ needs.resolve.outputs.los_kern_sha }}
+      LOS_MODS_SHA: ${{ needs.resolve.outputs.los_mods_sha }}
+      LOS_DT_SHA: ${{ needs.resolve.outputs.los_dt_sha }}
+      SUSFS_SHA: ${{ needs.resolve.outputs.susfs_sha }}
+      AK3_SHA: ${{ needs.resolve.outputs.ak3_sha }}
+      REQUESTED_MATRIX: ${{ needs.resolve.outputs.matrix_json }}
+    steps:
+      - name: Download build-meta
+        uses: actions/download-artifact@v4
+        with:
+          name: build-meta
+          path: ${{ runner.temp }}/release_work/meta
+
+      - name: Download passing release-ready payload(s)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-ready-*
+          path: ${{ runner.temp }}/release_work/flavors
+
+      - name: Assemble Release Notes & publish Release
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/release_work"
+
+          python3 - "$WORK" <<'PY'
+          import json, os, pathlib, sys
+
+          work = pathlib.Path(sys.argv[1])
+          flavors_dir = work / "flavors"
+          order = ["bakasu", "kernelsu", "next", "sukisu-nova"]
+          slug_map = {
+              "bakasu": "bakasu",
+              "kernelsu": "kernelsu",
+              "next": "ksun",
+              "sukisu-nova": "sukisu-nova",
+          }
+
+          passed = {}
+          if flavors_dir.exists():
+              for meta_file in flavors_dir.glob("*/flavor_result.json"):
+                  d = json.loads(meta_file.read_text(encoding="utf-8"))
+                  d["_dir"] = str(meta_file.parent)
+                  passed[d["flavor"]] = d
+
+          if not passed:
+              sys.exit("ERROR: zero root flavors passed build + KMI CRC gate; aborting Release.")
+
+          req = json.loads(os.environ["REQUESTED_MATRIX"])["include"]
+          failed_variants = [x["variant"] for x in req if x["flavor"] not in passed]
+          ordered_items = [passed[f] for f in order if f in passed]
+
+          first = ordered_items[0]
+          kver = first["kver"]
+          krel = first["krel"]
+          lto = first["lto"]
+          susfs_ver = first["susfs_ver"]
+          susfs_sha = first["susfs_sha"]
+          clang_ver = first["clang_ver"]
+          enable_susfs = os.environ.get("ENABLE_SUSFS", "true") == "true"
+          is_aggregated = os.environ.get("ROOT_FLAVORS", "all") == "all" or len(ordered_items) > 1
+
+          crc_line = (pathlib.Path(first["_dir"]) / "crc_summary_line.txt").read_text(encoding="utf-8").strip()
+          crc_table = (pathlib.Path(first["_dir"]) / "crc_table.md").read_text(encoding="utf-8").strip()
+          changelog = (work / "meta" / "upstream_changelog.md").read_text(encoding="utf-8").strip()
+
+          los_kern_short = os.environ["LOS_KERN_SHA"][:9]
+          los_mods_short = os.environ["LOS_MODS_SHA"][:7]
+          los_dt_short = os.environ["LOS_DT_SHA"][:7]
+          ak3_short = os.environ["AK3_SHA"][:7]
+          kernel_ref = os.environ["KERNEL_REF"]
+          kernel_branch = os.environ["KERNEL_BRANCH"]
+
+          root_title = " / ".join(f"{it['variant']} {it['ver_code']}" for it in ordered_items)
+
+          lines = [
+              f"**OnePlus 13 (`dodge`)** · LineageOS (`{kernel_branch}`) / AOSP (`{kver}`) · [使用與相容說明](https://github.com/hot-YUser/OP13_AOSP_KernelSU_SUSFS#使用方式)",
+              "",
+              "> [!NOTE]",
+              f"> - **Kernel**: `{kver}` (`LineageOS` @ `{los_kern_short}`) · `{lto}`",
+          ]
+          if is_aggregated:
+              root_summary = " · ".join(
+                  f"{it['variant']} `{it['ver_code']}` (`{it['commit']}`)" for it in ordered_items
+              )
+              if enable_susfs:
+                  lines.append(f"> - **SUSFS**: `{susfs_ver}` (`{susfs_sha}`)")
+              lines.append(f"> - **Root**: {root_summary}")
+          else:
+              it = ordered_items[0]
+              lines.append(f"> - **Root**: **{it['variant']}** `{it['ver_code']}` (`{it['repo']}` `{it['branch']}` @ `{it['commit']}`)")
+              if enable_susfs:
+                  lines.append(f"> - **SUSFS**: `{susfs_ver}` (`{susfs_sha}`)")
+          lines += [
+              f"> - **KMI CRC**: {crc_line}",
+              "",
+              "### Upstream Changes",
+              "",
+              changelog,
+              "",
+              "<details>",
+              "<summary>Build &amp; KMI Verification Details</summary>",
+              "",
+              "### Multi-ROM KMI / MODVERSIONS Verification",
+              "",
+              crc_table,
+              "",
+          ]
+
+          if is_aggregated:
+              lines += [
+                  "### Root Implementations (WildKernels-Aligned SUSFS Integration)",
+                  "",
+                  "| Flavor | Repository | Branch | Commit | Version Code | Package |",
+                  "| --- | --- | --- | --- | ---: | --- |",
+              ]
+              for it in ordered_items:
+                  lines.append(
+                      f"| **{it['variant']}** | `{it['repo']}` | `{it['branch']}` | `{it['commit']}` | `{it['ver_code']}` | `{it['zip_name']}` |"
+                  )
+              if failed_variants:
+                  lines += ["", f"> Skipped in this run (build/patch/CRC failed): {', '.join(failed_variants)}"]
+              lines.append("")
+
+          lines += [
+              "### Build Components",
+              "",
+              "| Component | Version / Commit |",
+              "| --- | --- |",
+              f"| `UTS_RELEASE` | `{krel}` (`{lto}` + `CFI_CLANG` + `MODVERSIONS`) |",
+          ]
+          if not is_aggregated:
+              it = ordered_items[0]
+              lines.append(f"| Root | **{it['variant']}** `{it['ver_code']}` (`{it['repo']}` `{it['branch']}` @ `{it['commit']}`) |")
+          lines += [
+              f"| LineageOS Kernel | `LineageOS/android_kernel_oneplus_sm8750` (`{kernel_branch}` @ `{los_kern_short}`) |",
+              f"| LineageOS Modules / DT | `sm8750-modules` @ `{los_mods_short}` / `sm8750-devicetrees` @ `{los_dt_short}` |",
+          ]
+          if enable_susfs:
+              lines.append(
+                  f"| SUSFS | `{susfs_ver}` (`simonpunk/susfs4ksu` `{os.environ['SUSFS_BRANCH']}` @ `{susfs_sha}`) |"
+              )
+          lines += [
+              f"| AnyKernel3 | `osm0sis/AnyKernel3` @ `{ak3_short}` |",
+              f"| Toolchain | `{clang_ver}` |",
+              "",
+              "</details>",
+              "",
+          ]
+
+          tag_slug = "" if is_aggregated else slug_map.get(ordered_items[0]["flavor"], ordered_items[0]["flavor"])
+
+          (work / "release_notes.md").write_text("\n".join(lines), encoding="utf-8")
+          (work / "publish_meta.json").write_text(
+              json.dumps(
+                  {
+                      "kver": kver,
+                      "tag_slug": tag_slug,
+                      "root_title": root_title,
+                      "susfs_ver": susfs_ver,
+                      "enable_susfs": enable_susfs,
+                      "zips": [str(pathlib.Path(it["_dir"]) / it["zip_name"]) for it in ordered_items],
+                  },
+                  ensure_ascii=False,
+              ),
+              encoding="utf-8",
+          )
+          PY
+
+          KVER="$(jq -r '.kver' "$WORK/publish_meta.json")"
+          TAG_SLUG="$(jq -r '.tag_slug' "$WORK/publish_meta.json")"
+          ROOT_TITLE="$(jq -r '.root_title' "$WORK/publish_meta.json")"
+          SUSFS_VER="$(jq -r '.susfs_ver' "$WORK/publish_meta.json")"
+          HAS_SUSFS="$(jq -r '.enable_susfs' "$WORK/publish_meta.json")"
+          mapfile -t ZIPS < <(jq -r '.zips[]' "$WORK/publish_meta.json")
+
+          BUILD_DATE="$(date -u +%Y%m%d)"
+          BUILD_DATE_DASH="$(date -u +%Y-%m-%d)"
+          if [ -n "$TAG_SLUG" ]; then
+            BASE_TAG="${KVER}-${TAG_SLUG}-${BUILD_DATE}"
+          else
+            BASE_TAG="${KVER}-${BUILD_DATE}"
+          fi
+          TAG="$BASE_TAG"
+          TITLE_SUFFIX=""
+          N=2
+          while gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; do
+            TAG="${BASE_TAG}-${N}"
+            TITLE_SUFFIX="-${N}"
+            N=$((N + 1))
+          done
+
+          if [ "$HAS_SUSFS" = "true" ]; then
+            TITLE="OnePlus13 LineageOS Kernels ${KVER} · ${ROOT_TITLE} & SUSFS ${SUSFS_VER} · ${BUILD_DATE_DASH}${TITLE_SUFFIX}"
+          else
+            TITLE="OnePlus13 LineageOS Kernels ${KVER} · ${ROOT_TITLE} · ${BUILD_DATE_DASH}${TITLE_SUFFIX}"
+          fi
+
+          for attempt in 1 2 3; do
+            if gh release create "$TAG" "${ZIPS[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target main \
+              --title "$TITLE" \
+              --notes-file "$WORK/release_notes.md"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "ERROR: gh release create failed after 3 attempts for $TAG" >&2
+              exit 1
+            fi
+            sleep 5
+          done
