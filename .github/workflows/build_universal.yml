@@ -433,9 +433,11 @@ jobs:
             KSU_TAG="$(git -C "$ROOT_DIR" describe --tags --abbrev=0 2>/dev/null || echo "main")"
             VER_CODE=$((30000 + KSU_COUNT))
           elif [ "$ROOT_FLAVOR" = "sukisu-nova" ]; then
-            KSU_COUNT="$(git -C "$ROOT_DIR" rev-list --count HEAD)"
+            # Fetch local main branch + tags so kernel/Makefile git fallback works even under GitHub API rate limits
+            timeout 120 git -C "$ROOT_DIR" fetch --tags origin refs/heads/main:refs/heads/main
+            KSU_COUNT="$(git -C "$ROOT_DIR" rev-list --count main)"
             KSU_TAG="$(git -C "$ROOT_DIR" describe --tags --abbrev=0 2>/dev/null || echo "builtin")"
-            VER_CODE=$((30000 + KSU_COUNT))
+            VER_CODE=$((30000 + KSU_COUNT - 4001))
             python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" trim-sukisu-managers "$KERNEL_DIR/$ROOT_DIR"
           fi
 
@@ -493,14 +495,19 @@ jobs:
           if [ "$ROOT_FLAVOR" = "kernelsu" ]; then
             cd "$KERNEL_DIR/$ROOT_DIR"
             UPSTREAM_10="$RUNNER_TEMP/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
-            PATCH_10="$UPSTREAM_10"
-            if ! patch -p1 --dry-run --forward -f < "$UPSTREAM_10" >/dev/null 2>&1; then
+            cp "$UPSTREAM_10" "$RUNNER_TEMP/10_enable_adapted.patch"
+            python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" adapt-ksu-10-patch "$RUNNER_TEMP/10_enable_adapted.patch" "$KERNEL_DIR/$ROOT_DIR"
+            PATCH_10="$RUNNER_TEMP/10_enable_adapted.patch"
+            if ! patch -p1 --dry-run --forward -f < "$PATCH_10" >/dev/null 2>&1; then
               echo "[*] 6.6 10_enable patch did not dry-run clean; trying gki-android14-6.1 copy (WildKernels fallback)"
               timeout 60 curl -fsSL \
                 "https://gitlab.com/simonpunk/susfs4ksu/-/raw/gki-android14-6.1/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" \
                 -o "$RUNNER_TEMP/10_enable_61.patch" || true
-              if [ -s "$RUNNER_TEMP/10_enable_61.patch" ] && patch -p1 --dry-run --forward -f < "$RUNNER_TEMP/10_enable_61.patch" >/dev/null 2>&1; then
-                PATCH_10="$RUNNER_TEMP/10_enable_61.patch"
+              if [ -s "$RUNNER_TEMP/10_enable_61.patch" ]; then
+                python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" adapt-ksu-10-patch "$RUNNER_TEMP/10_enable_61.patch" "$KERNEL_DIR/$ROOT_DIR"
+                if patch -p1 --dry-run --forward -f < "$RUNNER_TEMP/10_enable_61.patch" >/dev/null 2>&1; then
+                  PATCH_10="$RUNNER_TEMP/10_enable_61.patch"
+                fi
               fi
             fi
             set +e

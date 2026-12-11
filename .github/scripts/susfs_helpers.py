@@ -6,6 +6,7 @@ Subcommands (1:1 aligned with WildKernels/GKI_KernelSU_SUSFS):
   restore-context        <patch_file> <kernel_tree>
   fix-selinux-hide       <root_dir>
   trim-sukisu-managers   <sukisu_dir>
+  adapt-ksu-10-patch     <patch_file> <ksu_dir>
   self-test
 """
 
@@ -280,6 +281,63 @@ def cmd_trim_sukisu_managers(sukisu_dir: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 5. adapt-ksu-10-patch (tiann/KernelSU #4067 allowlist.c layout adapter)
+# ---------------------------------------------------------------------------
+_NEW_ALLOWLIST_SIG = (
+    "bool ksu_uid_should_umount(uid_t uid)\n"
+    "{\n"
+    "    if (likely(ksu_is_manager_appid_valid()) && unlikely(ksu_get_manager_appid() == uid % PER_USER_RANGE)) {\n"
+)
+_OLD_ALLOWLIST_HUNK_RE = re.compile(
+    r"@@ -\d+,10 \+\d+,7 @@ bool ksu_uid_should_umount\(uid_t uid\)\n"
+    r" \{\n"
+    r"     struct app_profile \*profile;\n"
+    r"     bool res;\n"
+    r"(-    if \(likely\(ksu_is_manager_appid_valid\(\)\) && unlikely\(ksu_get_manager_appid\(\) == uid % PER_USER_RANGE\)\) \{\n"
+    r"-        // we should not umount on manager!\n"
+    r"-        return false;\n"
+    r"-    \}\n"
+    r"\+\n"
+    r" #ifdef CONFIG_KSU_DISABLE_POLICY\n"
+    r"     return !__ksu_is_allow_uid\(uid\);\n"
+    r" #else\n)"
+)
+
+
+def cmd_adapt_ksu_10_patch(patch_file: str, ksu_dir: str) -> None:
+    patch_path = pathlib.Path(patch_file)
+    if not patch_path.is_file():
+        die(f"{patch_file}: not found")
+    allow_path = pathlib.Path(ksu_dir) / "kernel" / "policy" / "allowlist.c"
+    if not allow_path.is_file():
+        print(f"  {allow_path}: not found (no-op)")
+        return
+
+    allow_src = allow_path.read_text(encoding="utf-8", errors="replace")
+    sig_pos = allow_src.find(_NEW_ALLOWLIST_SIG)
+    if sig_pos == -1:
+        print("  allowlist.c uses pre-#4067 layout (no-op)")
+        return
+
+    patch_src = patch_path.read_text(encoding="utf-8", errors="replace")
+    m = _OLD_ALLOWLIST_HUNK_RE.search(patch_src)
+    if not m:
+        print("  10_enable_susfs_for_ksu.patch already synced with allowlist.c (no-op)")
+        return
+
+    # 1-indexed line number of the opening '{' right below bool ksu_uid_should_umount(...)
+    brace_line = allow_src[:sig_pos].count("\n") + 2
+    replacement = (
+        f"@@ -{brace_line},8 +{brace_line},5 @@ bool ksu_uid_should_umount(uid_t uid)\n"
+        f" {{\n"
+        f"{m.group(1)}"
+    )
+    new_patch = patch_src[: m.start()] + replacement + patch_src[m.end() :]
+    patch_path.write_text(new_patch, encoding="utf-8")
+    print(f"  adapted 10_enable_susfs_for_ksu.patch allowlist.c hunk for KernelSU #4067 (line {brace_line})")
+
+
+# ---------------------------------------------------------------------------
 # Minimal runnable self-test (no external test framework)
 # ---------------------------------------------------------------------------
 def cmd_self_test() -> None:
@@ -341,6 +399,49 @@ def cmd_self_test() -> None:
         out4 = (sk / "apk_sign.c").read_text(encoding="utf-8")
         assert _SUKISU_HASH in out4 and "c371061b" not in out4
 
+        # 5. adapt-ksu-10-patch (KernelSU #4067 allowlist.c hunk)
+        kp = p / "ksu" / "kernel" / "policy"
+        kp.mkdir(parents=True)
+        (kp / "allowlist.c").write_text(
+            "// header\n\n"
+            + _NEW_ALLOWLIST_SIG
+            + "        // we should not umount on manager!\n"
+            + "        return false;\n"
+            + "    }\n"
+            + "#ifdef CONFIG_KSU_DISABLE_POLICY\n"
+            + "    return !__ksu_is_allow_uid(uid);\n"
+            + "#else\n"
+            + "    struct app_profile *profile;\n"
+            + "    bool res;\n"
+            + "#endif\n}\n",
+            encoding="utf-8",
+        )
+        p10 = p / "10.patch"
+        p10.write_text(
+            "diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c\n"
+            "--- a/kernel/policy/allowlist.c\n"
+            "+++ b/kernel/policy/allowlist.c\n"
+            "@@ -291,10 +291,7 @@ bool ksu_uid_should_umount(uid_t uid)\n"
+            " {\n"
+            "     struct app_profile *profile;\n"
+            "     bool res;\n"
+            "-    if (likely(ksu_is_manager_appid_valid()) && unlikely(ksu_get_manager_appid() == uid % PER_USER_RANGE)) {\n"
+            "-        // we should not umount on manager!\n"
+            "-        return false;\n"
+            "-    }\n"
+            "+\n"
+            " #ifdef CONFIG_KSU_DISABLE_POLICY\n"
+            "     return !__ksu_is_allow_uid(uid);\n"
+            " #else\n",
+            encoding="utf-8",
+        )
+        cmd_adapt_ksu_10_patch(str(p10), str(p / "ksu"))
+        out5 = p10.read_text(encoding="utf-8")
+        assert "@@ -4,8 +4,5 @@ bool ksu_uid_should_umount(uid_t uid)\n {\n-    if (likely(" in out5
+        assert "struct app_profile *profile;" not in out5
+        cmd_adapt_ksu_10_patch(str(p10), str(p / "ksu"))  # idempotent no-op
+        assert p10.read_text(encoding="utf-8") == out5
+
     print("ALL SELF-TESTS PASSED!")
 
 
@@ -356,6 +457,8 @@ def main() -> None:
         cmd_fix_selinux_hide(sys.argv[2])
     elif cmd == "trim-sukisu-managers" and len(sys.argv) == 3:
         cmd_trim_sukisu_managers(sys.argv[2])
+    elif cmd == "adapt-ksu-10-patch" and len(sys.argv) == 4:
+        cmd_adapt_ksu_10_patch(sys.argv[2], sys.argv[3])
     elif cmd == "self-test":
         cmd_self_test()
     else:
