@@ -18,7 +18,7 @@
 
 ---
 
-## 支援的 Root 方案（Built-in + SUSFS `v2.4.x`）
+## 支援的 Root 方案（Built-in + SUSFS）
 
 | 方案 | 上游倉庫與分支 | 整合重點（WildKernels 對齊） | 搭配管理器 |
 | --- | --- | --- | --- |

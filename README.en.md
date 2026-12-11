@@ -18,7 +18,7 @@ Images are compiled strictly from the upstream `LineageOS/android_kernel_oneplus
 
 ---
 
-## Supported Root Flavors (Built-in + SUSFS `v2.4.x`)
+## Supported Root Flavors (Built-in + SUSFS)
 
 | Variant | Upstream Repository & Branch | Integration Notes (WildKernels-Aligned) | Recommended Manager |
 | --- | --- | --- | --- |
