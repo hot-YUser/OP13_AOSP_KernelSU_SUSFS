@@ -1020,11 +1020,13 @@ jobs:
           mapfile -t ZIPS < <(jq -r '.zips[]' "$WORK/publish_meta.json")
 
           BUILD_DATE="$(date -u +%Y%m%d)"
+          BUILD_TIME="$(date -u +%H%M)"
           BUILD_DATE_DASH="$(date -u +%Y-%m-%d)"
+          TAG_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [ -n "$TAG_SLUG" ]; then
-            BASE_TAG="${KVER}-${TAG_SLUG}-${BUILD_DATE}"
+            BASE_TAG="${KVER}-${BUILD_DATE}-${BUILD_TIME}-${TAG_SLUG}"
           else
-            BASE_TAG="${KVER}-${BUILD_DATE}"
+            BASE_TAG="${KVER}-${BUILD_DATE}-${BUILD_TIME}"
           fi
           TAG="$BASE_TAG"
           TITLE_SUFFIX=""
@@ -1041,10 +1043,24 @@ jobs:
             TITLE="OnePlus13 LineageOS Kernels ${KVER} · ${ROOT_TITLE} · ${BUILD_DATE_DASH}${TITLE_SUFFIX}"
           fi
 
+          # Create an annotated Git tag with real UTC tagger.date so GitHub /releases always sorts strictly newest-first
+          HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          TAG_OBJ_SHA="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/tags" \
+            -f tag="$TAG" \
+            -f message="$TITLE" \
+            -f object="$HEAD_SHA" \
+            -f type="commit" \
+            -f "tagger[name]=github-actions[bot]" \
+            -f "tagger[email]=41898282+github-actions[bot]@users.noreply.github.com" \
+            -f "tagger[date]=${TAG_ISO}" \
+            --jq '.sha')"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${TAG}" \
+            -f sha="$TAG_OBJ_SHA" >/dev/null
+
           for attempt in 1 2 3; do
             if gh release create "$TAG" "${ZIPS[@]}" \
               --repo "$GITHUB_REPOSITORY" \
-              --target main \
               --title "$TITLE" \
               --notes-file "$WORK/release_notes.md"; then
               break

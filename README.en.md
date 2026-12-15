@@ -74,11 +74,11 @@ gh workflow run build_universal.yml --repo hot-YUser/OP13_AOSP_KernelSU_SUSFS \
 - **Aggregated 4-in-1 Release (1 Release, 4 ZIPs)**
   - **Triggers**: Any update to shared base upstreams (`LineageOS/android_kernel_oneplus_sm8750`, `-modules`, `-devicetrees` auto-following their default branch, `gitlab.com/simonpunk/susfs4ksu` under `kernel_patches/`, `osm0sis/AnyKernel3`), **or** when all 4 root flavors happen to enter their 3-hour debounce window simultaneously.
   - **Debounce & Absorption**: Once in the 4-in-1 countdown, any new commit across **all 9 upstreams** (any directory) resets the 3-hour timer, and any pending single-flavor timers are cancelled and merged into the combined changelog. Fires `root_flavors=all` after 3 continuous hours of silence.
-  - **Naming**: Tag `<KVER>-<YYYYMMDD>`, title `OnePlus13 LineageOS Kernels <KVER> · BakaSU <Code> / KernelSU <Code> / KernelSU-Next <Code> / SukiSU-Nova <Code> & SUSFS <Ver> · <YYYY-MM-DD>`.
+  - **Naming**: Annotated tag `<KVER>-<YYYYMMDD>-<HHMM>`, title `OnePlus13 LineageOS Kernels <KVER> · BakaSU <Code> / KernelSU <Code> / KernelSU-Next <Code> / SukiSU-Nova <Code> & SUSFS <Ver> · <YYYY-MM-DD>`.
 - **Single-Root Release (1 Release, 1 ZIP)**
   - **Triggers**: Commits under `kernel/` or `uapi/` in a single root repository (`BakaSU`, `KernelSU`, `KernelSU-Next`, or `SukiSU-Nova`) while idle, provided no 4-in-1 condition fires within its 3-hour window.
   - **Debounce**: Any subsequent commit in that repository resets its 3-hour timer; dispatches only that flavor to avoid burning runner time and storage on unchanged variants.
-  - **Naming**: Tag `<KVER>-<slug>-<YYYYMMDD>` (`bakasu` / `kernelsu` / `ksun` / `sukisu-nova`), title `OnePlus13 LineageOS Kernels <KVER> · <Variant> <Code> & SUSFS <Ver> · <YYYY-MM-DD>`.
+  - **Naming**: Annotated tag `<KVER>-<YYYYMMDD>-<HHMM>-<slug>` (`bakasu` / `kernelsu` / `ksun` / `sukisu-nova`), title `OnePlus13 LineageOS Kernels <KVER> · <Variant> <Code> & SUSFS <Ver> · <YYYY-MM-DD>`.
 
 ---
 

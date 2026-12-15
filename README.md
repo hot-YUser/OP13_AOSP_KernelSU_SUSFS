@@ -74,11 +74,11 @@ gh workflow run build_universal.yml --repo hot-YUser/OP13_AOSP_KernelSU_SUSFS \
 - **四版齊發聚合 Release（1 則 Release 含 4 個 ZIP）**
   - **觸發條件**：共編底座任一上游變動（`LineageOS/android_kernel_oneplus_sm8750`、`-modules`、`-devicetrees` 皆自動追蹤預設分支、`gitlab.com/simonpunk/susfs4ksu` 限 `kernel_patches/`、`osm0sis/AnyKernel3`），或 **4 套 Root 剛好同時進入 3 小時等待期**。
   - **防抖與吸收**：一旦進入四版齊發倒數，**全部 9 個上游**任一新 Commit（不限目錄）皆重置 3 小時計時，並自動取消且吸收等待中的單套 Root 倒數；滿 3 小時全部靜默後觸發 `root_flavors=all`。
-  - **命名規則**：Tag `<KVER>-<YYYYMMDD>`，標題 `OnePlus13 LineageOS Kernels <KVER> · BakaSU <Code> / KernelSU <Code> / KernelSU-Next <Code> / SukiSU-Nova <Code> & SUSFS <Ver> · <YYYY-MM-DD>`。
+  - **命名規則**：Annotated Tag `<KVER>-<YYYYMMDD>-<HHMM>`，標題 `OnePlus13 LineageOS Kernels <KVER> · BakaSU <Code> / KernelSU <Code> / KernelSU-Next <Code> / SukiSU-Nova <Code> & SUSFS <Ver> · <YYYY-MM-DD>`。
 - **單套 Root Release（1 則 Release 含 1 個 ZIP）**
   - **觸發條件**：單一 Root 倉庫（`BakaSU` / `KernelSU` / `KernelSU-Next` / `SukiSU-Nova`）在閒置時出現 `kernel/` 或 `uapi/` 變動，且 3 小時等待期內未觸發上述四版齊發條件。
   - **防抖規則**：倒數期間該倉任何新 Commit 皆重置 3 小時；期滿後僅重建並發布該套。
-  - **命名規則**：Tag `<KVER>-<slug>-<YYYYMMDD>`（`bakasu` / `kernelsu` / `ksun` / `sukisu-nova`），標題 `OnePlus13 LineageOS Kernels <KVER> · <Variant> <Code> & SUSFS <Ver> · <YYYY-MM-DD>`。
+  - **命名規則**：Annotated Tag `<KVER>-<YYYYMMDD>-<HHMM>-<slug>`（`bakasu` / `kernelsu` / `ksun` / `sukisu-nova`），標題 `OnePlus13 LineageOS Kernels <KVER> · <Variant> <Code> & SUSFS <Ver> · <YYYY-MM-DD>`。
 
 ---
 
