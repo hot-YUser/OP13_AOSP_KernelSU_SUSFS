@@ -23,7 +23,7 @@
 | 方案 | 上游倉庫與分支 | 整合重點（WildKernels 對齊） | 搭配管理器 |
 | --- | --- | --- | --- |
 | **BakaSU** | `Baka-SU/BakaSU` (`main`) | 單管理器模式 + `KSU_TOOLKIT_SUPPORT=y` | BakaSU Manager |
-| **KernelSU** | `tiann/KernelSU` (`main`) | 套用 `10_enable_susfs_for_ksu.patch`（含自動脈絡適配） | Official KernelSU Manager |
+| **KernelSU** | `tiann/KernelSU` (`main`) | 套用 `10_enable_susfs_for_ksu.patch`（上游超前時單套自動略過等待、四版齊發自動回退最新相容提交） | Official KernelSU Manager |
 | **KernelSU-Next** | `pershoot/KernelSU-Next` (`dev-susfs`) | 版本碼對齊官方 `KernelSU-Next/dev` + pershoot `fs/susfs.c` 補丁 | Official KernelSU-Next Manager |
 | **SukiSU-Nova** | `SukiSU-Nova/SukiSU-Nova` (`builtin`) | 單管理器憑證收斂 + 本地 `main` 鎖定版本碼 | SukiSU-Nova Manager |
 
@@ -119,7 +119,7 @@ gh workflow run build_universal.yml --repo hot-YUser/OP13_AOSP_KernelSU_SUSFS \
 .github/
 ├── workflows/build_universal.yml      # 四套 Root 並行核心建置、三 ROM KMI 驗證與雙模式自動發版
 └── scripts/
-    ├── susfs_helpers.py               # WildKernels 對齊之 SUSFS / selinux_hide / 單管理器 / 補丁適配工具
+    ├── susfs_helpers.py               # WildKernels 對齊之 SUSFS / selinux_hide / 單管理器修補工具
     ├── extract_rom_target.py          # payload.bin / IKCFG / EROFS .ko 符號萃取（支援本機與 HTTP Range）
     ├── verify_multi_rom.py            # 多 ROM 動態串流 KMI 冒煙門禁與報告生成器
     └── verify_crc.py                  # 單一 ROM 離線 vmlinux.symvers CRC 比對工具

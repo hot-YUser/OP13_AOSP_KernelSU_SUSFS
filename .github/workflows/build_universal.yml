@@ -291,6 +291,7 @@ jobs:
       KERNEL_REF: ${{ needs.resolve.outputs.kernel_ref }}
       KERNEL_BRANCH: ${{ needs.resolve.outputs.kernel_branch }}
       MODULES_BRANCH: ${{ needs.resolve.outputs.modules_branch }}
+      REQUESTED_FLAVORS: ${{ needs.resolve.outputs.root_flavors }}
       LTO_MODE: ${{ needs.resolve.outputs.lto_mode }}
       CLANG_URL: ${{ needs.resolve.outputs.clang_url }}
       ENABLE_SUSFS: ${{ needs.resolve.outputs.enable_susfs }}
@@ -491,25 +492,86 @@ jobs:
           echo "sha=${SUSFS_SHA:0:8}" >> "$GITHUB_OUTPUT"
           echo "SUSFS: $SUSFS_VER (${SUSFS_SHA:0:8})"
 
-          # 3. For official tiann/KernelSU, apply 10_enable_susfs_for_ksu.patch (WildKernels susfs/action.yml)
+          # 3. For official tiann/KernelSU, apply 10_enable_susfs_for_ksu.patch with auto-compatibility guard
           if [ "$ROOT_FLAVOR" = "kernelsu" ]; then
             cd "$KERNEL_DIR/$ROOT_DIR"
             UPSTREAM_10="$RUNNER_TEMP/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
-            cp "$UPSTREAM_10" "$RUNNER_TEMP/10_enable_adapted.patch"
-            python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" adapt-ksu-10-patch "$RUNNER_TEMP/10_enable_adapted.patch" "$KERNEL_DIR/$ROOT_DIR"
-            PATCH_10="$RUNNER_TEMP/10_enable_adapted.patch"
-            if ! patch -p1 --dry-run --forward -f < "$PATCH_10" >/dev/null 2>&1; then
-              echo "[*] 6.6 10_enable patch did not dry-run clean; trying gki-android14-6.1 copy (WildKernels fallback)"
+            PATCH_61="$RUNNER_TEMP/10_enable_61.patch"
+            rm -f "$PATCH_61"
+
+            try_clean_10_patch() {
+              if patch -p1 --dry-run --forward -f < "$UPSTREAM_10" >/dev/null 2>&1; then
+                echo "$UPSTREAM_10"
+                return 0
+              fi
+              if [ -s "$PATCH_61" ] && patch -p1 --dry-run --forward -f < "$PATCH_61" >/dev/null 2>&1; then
+                echo "$PATCH_61"
+                return 0
+              fi
+              return 1
+            }
+
+            PATCH_10="$(try_clean_10_patch || true)"
+            if [ -z "$PATCH_10" ]; then
+              echo "[*] 6.6 10_enable patch did not dry-run clean on HEAD; fetching gki-android14-6.1 copy (WildKernels fallback)"
               timeout 60 curl -fsSL \
                 "https://gitlab.com/simonpunk/susfs4ksu/-/raw/gki-android14-6.1/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" \
-                -o "$RUNNER_TEMP/10_enable_61.patch" || true
-              if [ -s "$RUNNER_TEMP/10_enable_61.patch" ]; then
-                python3 "$GITHUB_WORKSPACE/.github/scripts/susfs_helpers.py" adapt-ksu-10-patch "$RUNNER_TEMP/10_enable_61.patch" "$KERNEL_DIR/$ROOT_DIR"
-                if patch -p1 --dry-run --forward -f < "$RUNNER_TEMP/10_enable_61.patch" >/dev/null 2>&1; then
-                  PATCH_10="$RUNNER_TEMP/10_enable_61.patch"
+                -o "$PATCH_61" || true
+              PATCH_10="$(try_clean_10_patch || true)"
+            fi
+
+            if [ -z "$PATCH_10" ]; then
+              echo "[*] tiann/KernelSU@${ROOT_COMMIT:0:8} is ahead of simonpunk/susfs4ksu@${SUSFS_SHA:0:8}; scanning up to 50 recent commits for newest clean match..."
+              COMPAT_SHA=""
+              for cand in $(git rev-list --max-count=50 HEAD | tail -n +2); do
+                git checkout -q "$cand"
+                FOUND_P="$(try_clean_10_patch || true)"
+                if [ -n "$FOUND_P" ]; then
+                  COMPAT_SHA="$cand"
+                  PATCH_10="$FOUND_P"
+                  break
                 fi
+              done
+
+              if [ "$REQUESTED_FLAVORS" = "kernelsu" ]; then
+                git checkout -q "$ROOT_COMMIT"
+                echo "deferred=true" >> "$GITHUB_OUTPUT"
+                if [ -n "$COMPAT_SHA" ]; then
+                  COMPAT_DISPLAY="\`${COMPAT_SHA:0:8}\`"
+                else
+                  COMPAT_DISPLAY="（前 50 筆內無相容提交）"
+                fi
+                {
+                  echo "### ⏳ KernelSU 等待上游 SUSFS 補丁同步（本次略過發版）"
+                  echo ""
+                  echo "- **上游最新提交**：\`tiann/KernelSU@${ROOT_COMMIT:0:8}\`"
+                  echo "- **目前 SUSFS 補丁**：\`simonpunk/susfs4ksu@${SUSFS_SHA:0:8}\`（\`10_enable_susfs_for_ksu.patch\` 尚未同步此重構）"
+                  echo "- **最新可套用提交**：${COMPAT_DISPLAY}"
+                  echo "- **後續動作**：待 \`simonpunk/susfs4ksu\` 推送同步更新後，監聽服務將自動觸發建置並收錄最新 \`tiann/KernelSU\`。"
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "[*] Single-flavor KernelSU deferred cleanly (waiting for upstream susfs4ksu sync)."
+                exit 0
+              fi
+
+              if [ -n "$COMPAT_SHA" ]; then
+                KSU_COUNT="$(git rev-list --count HEAD)"
+                KSU_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo "main")"
+                COMPAT_CODE=$((30000 + KSU_COUNT))
+                echo "effective_commit=$COMPAT_SHA" >> "$GITHUB_OUTPUT"
+                echo "effective_ver_code=$COMPAT_CODE" >> "$GITHUB_OUTPUT"
+                echo "effective_ver_name=${KSU_TAG}-${COMPAT_SHA:0:8}" >> "$GITHUB_OUTPUT"
+                {
+                  echo "### ℹ️ KernelSU 自動對齊最新相容提交（四版齊發保護）"
+                  echo ""
+                  echo "- \`tiann/KernelSU@${ROOT_COMMIT:0:8}\` 尚未與 \`simonpunk/susfs4ksu@${SUSFS_SHA:0:8}\` 同步，已自動回退至最新零衝突提交 \`${COMPAT_SHA:0:8}\`（版本碼 \`${COMPAT_CODE}\`）完成本次四版齊發。"
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "[+] Auto-aligned KernelSU to newest SUSFS-compatible commit: ${COMPAT_SHA:0:8} (code ${COMPAT_CODE})"
+              else
+                git checkout -q "$ROOT_COMMIT"
+                PATCH_10="$UPSTREAM_10"
               fi
             fi
+
             set +e
             patch -p1 --forward < "$PATCH_10" | tee "$RUNNER_TEMP/out_pkg/ksu_10_patch.log"
             P10_RC=${PIPESTATUS[0]}
@@ -563,6 +625,7 @@ jobs:
 
       - name: Configure pure LineageOS 24 universal kernel
         id: cfg
+        if: ${{ steps.susfs.outputs.deferred != 'true' }}
         timeout-minutes: 5
         run: |
           cd "$KERNEL_DIR"
@@ -643,6 +706,7 @@ jobs:
 
       - name: Build Image & vmlinux.symvers
         id: compile
+        if: ${{ steps.susfs.outputs.deferred != 'true' }}
         timeout-minutes: 40
         run: |
           cd "$KERNEL_DIR"
@@ -671,13 +735,14 @@ jobs:
 
           # Extract exact compiled KSU_VERSION from Kbuild log when emitted, fallback to pre-calc
           LOG_VER="$(grep -oE -- '-- [^:]+version( code)?: [0-9]+' "$RUNNER_TEMP/build.log" | tail -n1 | grep -oE '[0-9]+' || true)"
-          FINAL_VER="${LOG_VER:-${{ steps.root_setup.outputs.ver_code || 'none' }}}"
+          FINAL_VER="${LOG_VER:-${{ steps.susfs.outputs.effective_ver_code || steps.root_setup.outputs.ver_code || 'none' }}}"
           echo "ver_code=$FINAL_VER" >> "$GITHUB_OUTPUT"
           echo "Compiled KSU version code: $FINAL_VER (log=${LOG_VER:-n/a})"
           echo "SUSFS hits in Image: $(strings out/arch/arm64/boot/Image | grep -ci 'susfs' || true)"
 
       - name: Run Multi-ROM live KMI / MODVERSIONS CRC verification gate
         id: crc_gate
+        if: ${{ steps.susfs.outputs.deferred != 'true' }}
         timeout-minutes: 10
         run: |
           cd "$KERNEL_DIR"
@@ -711,7 +776,7 @@ jobs:
 
       - name: Package AnyKernel3 ZIP (only when CRC gate PASS)
         id: pkg
-        if: ${{ steps.crc_gate.outputs.status == 'PASS' }}
+        if: ${{ steps.susfs.outputs.deferred != 'true' && steps.crc_gate.outputs.status == 'PASS' }}
         timeout-minutes: 5
         run: |
           mkdir -p "$RUNNER_TEMP/AnyKernel3"
@@ -777,9 +842,11 @@ jobs:
           cp "$RUNNER_TEMP/out_pkg/crc_table.md" "$RUNNER_TEMP/release_ready/crc_table.md"
           cp "$RUNNER_TEMP/out_pkg/crc_summary_line.txt" "$RUNNER_TEMP/release_ready/crc_summary_line.txt"
 
+          EFF_ROOT_COMMIT="${{ steps.susfs.outputs.effective_commit || env.ROOT_COMMIT }}"
+          EFF_VER_NAME="${{ steps.susfs.outputs.effective_ver_name || steps.root_setup.outputs.ver_name || 'none' }}"
           python3 - "$RUNNER_TEMP/release_ready/flavor_result.json" \
-            "$ROOT_FLAVOR" "$ROOT_VARIANT" "$ROOT_REPO" "$ROOT_BRANCH" "$ROOT_COMMIT" \
-            "$KSU_CODE" "${{ steps.root_setup.outputs.ver_name || 'none' }}" \
+            "$ROOT_FLAVOR" "$ROOT_VARIANT" "$ROOT_REPO" "$ROOT_BRANCH" "$EFF_ROOT_COMMIT" \
+            "$KSU_CODE" "$EFF_VER_NAME" \
             "$KVER" "$KREL" "$LTO_TAG" "$SUSFS_VER" "${SUSFS_SHA:0:8}" "$ZIP_NAME" \
             "${{ steps.fetch_src.outputs.clang_ver }}" <<'PY'
           import json, sys
@@ -806,7 +873,7 @@ jobs:
           PY
 
       - name: Upload full debug & CRC artifact
-        if: always()
+        if: ${{ always() && steps.susfs.outputs.deferred != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: op13-${{ needs.resolve.outputs.kernel_branch }}-${{ matrix.flavor }}-${{ steps.cfg.outputs.kver || 'err' }}-run-${{ github.run_number }}-${{ steps.crc_gate.outputs.status || 'ERROR' }}
@@ -814,7 +881,7 @@ jobs:
           retention-days: 14
 
       - name: Upload release-ready payload (only when CRC gate PASS)
-        if: ${{ steps.crc_gate.outputs.status == 'PASS' && env.PUBLISH_RELEASE == 'true' && env.CLEAN_BASELINE != 'true' }}
+        if: ${{ steps.susfs.outputs.deferred != 'true' && steps.crc_gate.outputs.status == 'PASS' && env.PUBLISH_RELEASE == 'true' && env.CLEAN_BASELINE != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: release-ready-${{ matrix.flavor }}
@@ -822,7 +889,7 @@ jobs:
           retention-days: 2
 
       - name: Enforce CRC gate status
-        if: ${{ steps.crc_gate.outputs.status != 'PASS' }}
+        if: ${{ steps.susfs.outputs.deferred != 'true' && steps.crc_gate.outputs.status != 'PASS' }}
         run: |
           echo "ERROR: Multi-ROM KMI / CRC verification gate FAILED for ${ROOT_VARIANT}!"
           cat "$RUNNER_TEMP/out_pkg/crc_verification_report.txt" || true
@@ -840,6 +907,7 @@ jobs:
     timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
+      BUILD_RESULT: ${{ needs.build.result }}
       KERNEL_REF: ${{ needs.resolve.outputs.kernel_ref }}
       KERNEL_BRANCH: ${{ needs.resolve.outputs.kernel_branch }}
       ROOT_FLAVORS: ${{ needs.resolve.outputs.root_flavors }}
@@ -889,6 +957,10 @@ jobs:
                   passed[d["flavor"]] = d
 
           if not passed:
+              if os.environ.get("BUILD_RESULT") == "success":
+                  print("INFO: No release payloads produced (deferred waiting for upstream SUSFS patch sync); skipping Release cleanly.")
+                  (work / "skip_release").write_text("1", encoding="utf-8")
+                  sys.exit(0)
               sys.exit("ERROR: zero root flavors passed build + KMI CRC gate; aborting Release.")
 
           req = json.loads(os.environ["REQUESTED_MATRIX"])["include"]
@@ -1011,6 +1083,11 @@ jobs:
               encoding="utf-8",
           )
           PY
+
+          if [ -f "$WORK/skip_release" ]; then
+            echo "Release skipped cleanly (build deferred awaiting upstream SUSFS sync)."
+            exit 0
+          fi
 
           KVER="$(jq -r '.kver' "$WORK/publish_meta.json")"
           TAG_SLUG="$(jq -r '.tag_slug' "$WORK/publish_meta.json")"

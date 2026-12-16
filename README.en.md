@@ -23,7 +23,7 @@ Images are compiled strictly from the upstream `LineageOS/android_kernel_oneplus
 | Variant | Upstream Repository & Branch | Integration Notes (WildKernels-Aligned) | Recommended Manager |
 | --- | --- | --- | --- |
 | **BakaSU** | `Baka-SU/BakaSU` (`main`) | Single-manager mode + `KSU_TOOLKIT_SUPPORT=y` | BakaSU Manager |
-| **KernelSU** | `tiann/KernelSU` (`main`) | Applies `10_enable_susfs_for_ksu.patch` (with auto hunk adaptation) | Official KernelSU Manager |
+| **KernelSU** | `tiann/KernelSU` (`main`) | Applies `10_enable_susfs_for_ksu.patch` (auto-defers single run or steps back to newest clean commit on 4-in-1 when ahead of SUSFS) | Official KernelSU Manager |
 | **KernelSU-Next** | `pershoot/KernelSU-Next` (`dev-susfs`) | Version code aligned to upstream `KernelSU-Next/dev` + pershoot `fs/susfs.c` picks | Official KernelSU-Next Manager |
 | **SukiSU-Nova** | `SukiSU-Nova/SukiSU-Nova` (`builtin`) | Single-manager certificate trimming + deterministic `main` version count | SukiSU-Nova Manager |
 
@@ -119,7 +119,7 @@ gh workflow run build_universal.yml --repo hot-YUser/OP13_AOSP_KernelSU_SUSFS \
 .github/
 ├── workflows/build_universal.yml      # 4-flavor matrix build, 3-ROM KMI gate, dual-mode Release publisher
 └── scripts/
-    ├── susfs_helpers.py               # WildKernels-aligned SUSFS / selinux_hide / manager / patch helpers
+    ├── susfs_helpers.py               # WildKernels-aligned SUSFS / selinux_hide / single-manager helpers
     ├── extract_rom_target.py          # payload.bin / IKCFG / EROFS .ko extractor (local & HTTP Range)
     ├── verify_multi_rom.py            # Live multi-ROM KMI smoke gate & report generator
     └── verify_crc.py                  # Offline single-ROM vmlinux.symvers CRC verifier

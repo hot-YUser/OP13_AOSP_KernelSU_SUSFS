@@ -27,8 +27,8 @@
 
 ### 情境 2：排錯 SUSFS 補丁衝突（`Integrate SUSFS` 失敗）
 
-1. 從失敗 Run 下載 Artifact 中的 `rejects/*.rej` 與 `susfs_patch.log`。
-2. 對照衝突檔案在 `LineageOS/android_kernel_oneplus_sm8750` 最新樹的上下文與 `simonpunk/susfs4ksu` 的 patch，確認原因後回報修補方案（或補入精簡修正補丁並重新驗證 `CRC PASS`）。
+1. 官方 `tiann/KernelSU` 已內建自動相容保護：若 `10_enable_susfs_for_ksu.patch` 尚未跟進 `tiann/KernelSU@main` 最新重構，單套觸發會乾淨略過並於 Step Summary 註記等待 `simonpunk` 同步，四版齊發則自動回退至最近 50 筆中最新一筆零衝突提交編譯。
+2. 若為 `50_add_susfs_in_gki-android15-6.6.patch` 或超過 50 筆均無法套用，從失敗 Run 下載 Artifact 中的 `rejects/*.rej` 與 `susfs_patch.log`，對照 `LineageOS/android_kernel_oneplus_sm8750` 最新樹的上下文與 `simonpunk/susfs4ksu` 補丁回報修補方案。
 
 ### 情境 3：排錯多 ROM KMI 門禁失敗（`CRC FAIL`）
 
