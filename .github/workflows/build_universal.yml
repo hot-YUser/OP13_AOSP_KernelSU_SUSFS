@@ -101,6 +101,7 @@ jobs:
       los_dt_sha: ${{ steps.meta.outputs.los_dt_sha }}
       susfs_sha: ${{ steps.meta.outputs.susfs_sha }}
       ak3_sha: ${{ steps.meta.outputs.ak3_sha }}
+      ak3_arm64_sha: ${{ steps.meta.outputs.ak3_arm64_sha }}
       matrix_json: ${{ steps.meta.outputs.matrix_json }}
     steps:
       - name: Resolve immutable SHAs and fan-out matrix
@@ -175,6 +176,7 @@ jobs:
           LOS_DT_SHA="$(resolve_sha "$DT_REPO" "$EFFECTIVE_MODULES_BRANCH")"
           SUSFS_SHA="$(resolve_sha "$SUSFS_REPO" "$SUSFS_BRANCH")"
           AK3_SHA="$(resolve_sha "$AK3_REPO" "master")"
+          AK3_ARM64_SHA="$(resolve_sha "$AK3_REPO" "arm64-tools")"
 
           # Resolve all 4 root implementations (1:1 aligned with WildKernels/GKI_KernelSU_SUSFS)
           if [ "$IN_ENABLE_SUSFS" = "true" ]; then
@@ -265,12 +267,13 @@ jobs:
             echo "los_dt_sha=$LOS_DT_SHA"
             echo "susfs_sha=$SUSFS_SHA"
             echo "ak3_sha=$AK3_SHA"
+            echo "ak3_arm64_sha=$AK3_ARM64_SHA"
             echo "matrix_json=$MATRIX_JSON"
           } >> "$GITHUB_OUTPUT"
 
           echo "Resolved matrix: $MATRIX_JSON"
           echo "LineageOS: kern=${LOS_KERN_SHA:0:10} mods=${LOS_MODS_SHA:0:10} dt=${LOS_DT_SHA:0:10}"
-          echo "SUSFS=${SUSFS_SHA:0:10} AK3=${AK3_SHA:0:10}"
+          echo "SUSFS=${SUSFS_SHA:0:10} AK3=${AK3_SHA:0:10} AK3_ARM64=${AK3_ARM64_SHA:0:10}"
 
       - name: Upload build-meta artifact
         uses: actions/upload-artifact@v4
@@ -303,6 +306,7 @@ jobs:
       LOS_DT_SHA: ${{ needs.resolve.outputs.los_dt_sha }}
       SUSFS_SHA: ${{ needs.resolve.outputs.susfs_sha }}
       AK3_SHA: ${{ needs.resolve.outputs.ak3_sha }}
+      AK3_ARM64_SHA: ${{ needs.resolve.outputs.ak3_arm64_sha }}
       ROOT_FLAVOR: ${{ matrix.flavor }}
       ROOT_VARIANT: ${{ matrix.variant }}
       ROOT_DIR: ${{ matrix.dir }}
@@ -779,12 +783,42 @@ jobs:
         if: ${{ steps.susfs.outputs.deferred != 'true' && steps.crc_gate.outputs.status == 'PASS' }}
         timeout-minutes: 5
         run: |
-          mkdir -p "$RUNNER_TEMP/AnyKernel3"
+          mkdir -p "$RUNNER_TEMP/AnyKernel3" "$RUNNER_TEMP/AnyKernel3-arm64"
           cd "$RUNNER_TEMP/AnyKernel3"
           git init -q
           git remote add origin "$AK3_REPO"
           timeout 120 git fetch --depth=1 origin "$AK3_SHA"
           git checkout -q FETCH_HEAD
+
+          # SM8750 (Snapdragon 8 Elite) is AArch64-only (no 32-bit ARM execution);
+          # replace osm0sis/AnyKernel3 master's 32-bit ARM tools with official arm64-tools.
+          git -C "$RUNNER_TEMP/AnyKernel3-arm64" init -q
+          git -C "$RUNNER_TEMP/AnyKernel3-arm64" remote add origin "$AK3_REPO"
+          timeout 120 git -C "$RUNNER_TEMP/AnyKernel3-arm64" fetch --depth=1 origin "$AK3_ARM64_SHA"
+          git -C "$RUNNER_TEMP/AnyKernel3-arm64" checkout -q FETCH_HEAD
+          for bin in "$RUNNER_TEMP/AnyKernel3-arm64"/*; do
+            [ -f "$bin" ] && cp -f "$bin" ./tools/
+          done
+          chmod 755 ./tools/*
+
+          python3 - <<'PY'
+          import pathlib, sys
+          tools = pathlib.Path("tools")
+          required = {"busybox", "magiskboot"}
+          bins = [p for p in sorted(tools.iterdir()) if p.is_file() and p.suffix != ".sh"]
+          missing = required - {p.name for p in bins}
+          if missing:
+              sys.exit(f"ERROR: missing required AK3 tools: {sorted(missing)}")
+          for p in bins:
+              hdr = p.read_bytes()[:20]
+              if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+                  sys.exit(f"ERROR: {p} is not an ELF binary")
+              ei_class = hdr[4]
+              e_machine = int.from_bytes(hdr[18:20], "little")
+              if ei_class != 2 or e_machine != 183:
+                  sys.exit(f"ERROR: {p} is not 64-bit AArch64 ELF (class={ei_class}, machine={e_machine})")
+          print(f"Verified {len(bins)} AnyKernel3 tools are 64-bit AArch64 ELF:", [p.name for p in bins])
+          PY
 
           KVER="${{ steps.cfg.outputs.kver }}"
           KREL="${{ steps.cfg.outputs.krel }}"
@@ -819,13 +853,16 @@ jobs:
           do.systemless=0
           do.cleanup=1
           do.cleanuponabort=0
-          supported.versions=15-18
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
           '; }
 
           BLOCK=boot;
           IS_SLOT_DEVICE=1;
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
+          NO_MAGISK_CHECK=1;
 
           . tools/ak3-core.sh;
 
@@ -917,6 +954,7 @@ jobs:
       LOS_DT_SHA: ${{ needs.resolve.outputs.los_dt_sha }}
       SUSFS_SHA: ${{ needs.resolve.outputs.susfs_sha }}
       AK3_SHA: ${{ needs.resolve.outputs.ak3_sha }}
+      AK3_ARM64_SHA: ${{ needs.resolve.outputs.ak3_arm64_sha }}
       REQUESTED_MATRIX: ${{ needs.resolve.outputs.matrix_json }}
     steps:
       - name: Download build-meta
@@ -985,6 +1023,7 @@ jobs:
           los_mods_short = os.environ["LOS_MODS_SHA"][:7]
           los_dt_short = os.environ["LOS_DT_SHA"][:7]
           ak3_short = os.environ["AK3_SHA"][:7]
+          ak3_arm64_short = os.environ["AK3_ARM64_SHA"][:7]
           kernel_ref = os.environ["KERNEL_REF"]
           kernel_branch = os.environ["KERNEL_BRANCH"]
 
@@ -1058,7 +1097,7 @@ jobs:
                   f"| SUSFS | `{susfs_ver}` (`simonpunk/susfs4ksu` `{os.environ['SUSFS_BRANCH']}` @ `{susfs_sha}`) |"
               )
           lines += [
-              f"| AnyKernel3 | `osm0sis/AnyKernel3` @ `{ak3_short}` |",
+              f"| AnyKernel3 | `osm0sis/AnyKernel3` @ `{ak3_short}` (`arm64-tools` @ `{ak3_arm64_short}`) |",
               f"| Toolchain | `{clang_ver}` |",
               "",
               "</details>",
